@@ -1,0 +1,232 @@
+"""Primary-speaker voice activity detection on top of Nearfield.
+
+For every 8 ms frame the detector says how likely it is that
+
+    near  - the primary speaker (the voice close to the mic: handset, headset, laptop) is talking,
+    far   - someone else is talking in the background (a colleague across the room, a TV, babble),
+
+and so whether the frame is near-field speech, far-field speech or non-speech.
+
+How: the Nearfield separation network (fast model) runs on the call; a small causal recurrent head reads
+40 log-mel bands of the input and 40 of Nearfield's separated output and writes the two probabilities.
+Decisions for a frame are ready 32 ms after the frame's centre has been heard (Nearfield looks 2 frames
+ahead; the head itself looks at nothing in the future), the same as Silero's 32 ms window.
+
+    >>> vad = PrimaryVAD()
+    >>> p = vad(chunk_512_float32)          # Silero-style: probability the primary speaker is talking
+    >>> vad.last_near, vad.last_far          # per-frame probabilities of the last call
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+
+from .core import HOP, N_BINS, N_FFT, SR
+
+N_MELS = 40
+LOOK = 2                                                   # Nearfield "fast" look-ahead in frames
+HEAD_FILE = "primary-vad-v1.onnx"
+THRESHOLD = 0.5                                            # default activation threshold (Silero's); 0.6 = fewer false starts, more missed one-word replies
+_WIN = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(N_FFT) / N_FFT)).astype(np.float32)
+
+
+def mel_matrix(n_mels: int = N_MELS, fmin: float = 60.0, fmax: float = 8000.0) -> np.ndarray:
+    """HTK-style triangular mel filterbank, (n_mels, 257)."""
+    hz2mel = lambda f: 2595.0 * np.log10(1.0 + f / 700.0)
+    mel2hz = lambda m: 700.0 * (10 ** (m / 2595.0) - 1.0)
+    pts = mel2hz(np.linspace(hz2mel(fmin), hz2mel(fmax), n_mels + 2))
+    f = np.arange(N_BINS) * SR / N_FFT
+    m = np.zeros((n_mels, N_BINS), np.float32)
+    for i in range(n_mels):
+        lo, c, hi = pts[i], pts[i + 1], pts[i + 2]
+        m[i] = np.clip(np.minimum((f - lo) / (c - lo), (hi - f) / (hi - c)), 0, None)
+    return m
+
+
+MEL = mel_matrix()
+
+
+def logmel(Z: np.ndarray) -> np.ndarray:
+    """(T, 257) complex spectrum -> (T, 40) log-mel power."""
+    p = Z.real ** 2 + Z.imag ** 2
+    return np.log(p @ MEL.T + 1e-6).astype(np.float32)
+
+
+def stft(x: np.ndarray) -> np.ndarray:
+    """Frames centred on samples 0, 128, 256, ... (half a window of zeros in front, as Nearfield does)."""
+    x = np.concatenate([np.zeros(N_FFT // 2, np.float32), np.asarray(x, np.float32), np.zeros(N_FFT // 2, np.float32)])
+    n = len(x) // HOP - (N_FFT // HOP) + 1
+    idx = np.arange(N_FFT)[None, :] + HOP * np.arange(n)[:, None]
+    return np.fft.rfft(x[idx] * _WIN, axis=1).astype(np.complex64)
+
+
+def frame_db(x: np.ndarray) -> np.ndarray:
+    """Energy (dBFS of the mean square) of the frame centred on each multiple of 128 samples."""
+    x = np.concatenate([np.zeros(N_FFT // 2, np.float32), np.asarray(x, np.float32), np.zeros(N_FFT // 2, np.float32)])
+    n = len(x) // HOP - (N_FFT // HOP) + 1
+    if n <= 0:
+        return np.zeros(0)
+    c = np.concatenate([[0.0], np.cumsum(x.astype(np.float64) ** 2)])
+    s = np.arange(n) * HOP
+    e = (c[s + N_FFT] - c[s]) / N_FFT
+    return 10 * np.log10(e + 1e-12)
+
+
+def _session(path: str, threads: int = 1):
+    import onnxruntime as ort
+    o = ort.SessionOptions()
+    o.intra_op_num_threads = threads
+    o.inter_op_num_threads = 1
+    o.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    return ort.InferenceSession(path, o, providers=["CPUExecutionProvider"])
+
+
+class Frontend:
+    """STFT + Nearfield separation + log-mel features.
+
+    offline(x)  -> (T, 80) features aligned on content frames: [logmel(input), logmel(separated)].
+    step(chunk) -> features for the frames completed by this chunk, in streaming order: row s holds
+                   logmel(input frame s-2) and logmel(separated frame s-2), i.e. both lag 2 frames
+                   (the separated frame is only ready then).
+    """
+
+    def __init__(self, model_path: str | None = None, threads: int = 1, session=None):
+        from .weights import model_path as _mp
+        self._sess = session or _session(model_path or _mp("fast"), threads)
+        self.reset()
+
+    def reset(self) -> None:
+        self._state = np.zeros((4, 64, 128), np.float32)
+        self._buf = np.zeros(N_FFT // 2, np.float32)
+        self._hist: list[np.ndarray] = []
+        self._xm_hist: list[np.ndarray] = []
+
+    @staticmethod
+    def _ri(Z):
+        return np.stack([Z.real, Z.imag], -1).astype(np.float32)
+
+    def offline(self, x: np.ndarray) -> np.ndarray:
+        X = stft(x)[: len(x) // HOP]                      # frames centred on 0, 128, ..., one per hop
+        T = len(X)
+        Z = np.zeros((LOOK, N_BINS), np.complex64)
+        xin = np.concatenate([X, Z])
+        xd = np.concatenate([Z, X])
+        state = np.zeros((4, 64, 128), np.float32)
+        ys = []
+        for i in range(0, T + LOOK, 1250):               # 10 s per call keeps memory flat
+            y, state = self._sess.run(None, {"x": self._ri(xin[i:i + 1250]), "xd": self._ri(xd[i:i + 1250]), "state": state})
+            ys.append(y)
+        y = np.concatenate(ys)
+        Y = (y[..., 0] + 1j * y[..., 1])[LOOK:LOOK + T]
+        return np.concatenate([logmel(X), logmel(Y)], axis=1)
+
+    def step(self, audio: np.ndarray) -> np.ndarray:
+        self._buf = np.concatenate([self._buf, np.asarray(audio, np.float32)])
+        n = (len(self._buf) - N_FFT) // HOP + 1 if len(self._buf) >= N_FFT else 0
+        if n <= 0:
+            return np.zeros((0, 2 * N_MELS), np.float32)
+        idx = np.arange(N_FFT)[None, :] + HOP * np.arange(n)[:, None]
+        X = np.fft.rfft(self._buf[idx] * _WIN, axis=1).astype(np.complex64)
+        self._buf = self._buf[n * HOP:]
+        Xd = np.zeros_like(X)
+        for t in range(n):
+            self._hist.append(X[t])
+            if len(self._hist) > LOOK:
+                Xd[t] = self._hist.pop(0)
+        y, self._state = self._sess.run(None, {"x": self._ri(X), "xd": self._ri(Xd), "state": self._state})
+        Y = y[..., 0] + 1j * y[..., 1]
+        xm, ym = logmel(X), logmel(Y)
+        out = []
+        for t in range(n):
+            self._xm_hist.append(xm[t])
+            if len(self._xm_hist) > LOOK:
+                out.append(np.concatenate([self._xm_hist.pop(0), ym[t]]))
+        return np.stack(out) if out else np.zeros((0, 2 * N_MELS), np.float32)
+
+
+def head_path() -> str:
+    return os.environ.get("NEARFIELD_VAD_MODEL") or str(Path(__file__).with_name(HEAD_FILE))
+
+
+class PrimaryVAD:
+    """Streaming primary-speaker VAD at 16 kHz.
+
+    >>> vad = PrimaryVAD()
+    >>> p = vad(chunk)              # any chunk size (Silero uses 512): probability the primary speaker is talking
+    >>> near, far = vad.process(x)  # per-frame probabilities (8 ms frames) for the frames completed by x
+
+    primary: "near" (default) scores only the voice close to the mic; "any" scores any speech, near or far.
+    Pass sessions=(nearfield_session, head_session) to share loaded models between many streams.
+    """
+
+    LABELS = ("non-speech", "near", "far")
+
+    def __init__(self, primary: str = "near", threads: int = 1, sessions=None, head_model: str | None = None):
+        if primary not in ("near", "any"):
+            raise ValueError("primary must be 'near' or 'any'")
+        self.primary = primary
+        nf, hd = sessions if sessions is not None else (None, None)
+        self._fe = Frontend(threads=threads, session=nf)
+        self._head = hd or _session(head_model or head_path(), threads)
+        shp = {i.name: i.shape for i in self._head.get_inputs()}
+        self._shapes = {k: [d if isinstance(d, int) else 1 for d in v] for k, v in shp.items() if k != "feats"}
+        self.reset()
+
+    @staticmethod
+    def load_sessions(threads: int = 1, head_model: str | None = None):
+        from .weights import model_path as _mp
+        return _session(_mp("fast"), threads), _session(head_model or head_path(), threads)
+
+    def reset(self) -> None:
+        self._fe.reset()
+        self._st = {k: np.zeros(v, np.float32) for k, v in self._shapes.items()}
+        self.last_near = np.zeros(0, np.float32)
+        self.last_far = np.zeros(0, np.float32)
+        self._p = 0.0
+
+    def process(self, audio: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        f = self._fe.step(audio)
+        if len(f) == 0:
+            self.last_near = self.last_far = np.zeros(0, np.float32)
+            return self.last_near, self.last_far
+        out = self._head.run(None, {"feats": f[None].astype(np.float32), **self._st})
+        p = out[0][0]
+        self._st = dict(zip(self._st.keys(), out[1:]))
+        self.last_near, self.last_far = p[:, 0].copy(), p[:, 1].copy()
+        return self.last_near, self.last_far
+
+    def __call__(self, audio: np.ndarray) -> float:
+        near, far = self.process(audio)
+        if len(near):
+            p = near if self.primary == "near" else np.maximum(near, far)
+            self._p = float(p.mean())
+        return self._p
+
+    @staticmethod
+    def labels(near: np.ndarray, far: np.ndarray, threshold: float = THRESHOLD) -> np.ndarray:
+        """0 = non-speech, 1 = near-field speech (wins when both), 2 = far-field speech."""
+        return np.where(near >= threshold, 1, np.where(far >= threshold, 2, 0)).astype(np.int8)
+
+
+def classify(audio: np.ndarray, sample_rate: int = SR) -> dict:
+    """A whole recording: per-frame near / far probabilities, labels and near-speech segments (seconds)."""
+    import soxr
+    x = np.asarray(audio, np.float32)
+    if sample_rate != SR:
+        x = soxr.resample(x, sample_rate, SR).astype(np.float32)
+    v = PrimaryVAD()
+    near, far = [], []
+    for i in range(0, len(x), SR):
+        a, b = v.process(x[i:i + SR]); near.append(a); far.append(b)
+    a, b = v.process(np.zeros(N_FFT + LOOK * HOP, np.float32)); near.append(a); far.append(b)
+    near = np.concatenate(near)[: len(x) // HOP]; far = np.concatenate(far)[: len(x) // HOP]
+    lab = PrimaryVAD.labels(near, far)
+    segs, s = [], None
+    for t, l in enumerate(np.append(lab, 0)):
+        if l == 1 and s is None:
+            s = t
+        elif l != 1 and s is not None:
+            segs.append((s * HOP / SR, t * HOP / SR)); s = None
+    return dict(near=near, far=far, labels=lab, frame_s=HOP / SR, near_segments=segs)

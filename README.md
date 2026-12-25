@@ -155,6 +155,35 @@ clean(audio, sr, model="best")
 
 Or, without touching code, set the environment variable `NEARFIELD_QUALITY=best`. An explicit `model=` argument wins over it.
 
+## Primary-speaker VAD (near / far / silence)
+
+`nearfield.primary_vad` adds a small streaming head (278k parameters, about 14 ms of CPU per second of audio on top of Nearfield) that labels every 8 ms frame as **near-field speech** (the person on the mic), **far-field speech** (anyone else in the room, TV, babble) or **non-speech**. It works as a drop-in replacement for Silero in LiveKit and triggers Speechmatics' forced end of utterance only on the primary speaker.
+
+```python
+from nearfield.primary_vad import classify
+r = classify(audio, sr)          # r["near"], r["far"], r["labels"] (0/1/2 per 8 ms), r["near_segments"]
+```
+
+```python
+from nearfield.livekit import VAD          # pip install "nearfield[livekit]"
+vad = VAD.load()                           # same options as silero.VAD.load
+stt = speechmatics.STT(turn_detection_mode=speechmatics.TurnDetectionMode.EXTERNAL, vad=vad)
+```
+
+Labelling and removal are separate, and you can use either or both. The VAD only decides *when* the caller is talking: background speech is labelled `far` and does not start, extend or end a turn, but it is still in the audio. To also remove it from what Speechmatics transcribes, put `CleanAudio` (Nearfield itself) in front of the STT. You can switch it on and off while the call runs:
+
+```python
+from nearfield.livekit import CleanAudio
+clean = CleanAudio()                        # clean.enabled = False -> raw audio to STT again
+
+class MyAgent(Agent):
+    async def stt_node(self, audio, model_settings):
+        async for ev in Agent.default.stt_node(self, clean(audio), model_settings):
+            yield ev
+```
+
+See [vad/README.md](vad/README.md) for results against Silero, TEN VAD and FireRedVAD, the limits, and how to retrain.
+
 ## Install
 
 ```bash

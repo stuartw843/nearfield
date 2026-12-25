@@ -15,6 +15,7 @@ keywords = ["noise suppression", "voice isolation", "speech enhancement", "pipec
 
 [project.optional-dependencies]
 pipecat = ["pipecat-ai"]
+livekit = ["livekit-agents>=1.2", "livekit-plugins-silero>=1.2", "livekit-plugins-speechmatics>=1.2"]
 
 [project.urls]
 Homepage = "https://github.com/ground-state-foundry/nearfield"

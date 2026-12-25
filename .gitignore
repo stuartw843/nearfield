@@ -8,3 +8,4 @@ dist/
 build/
 *.egg-info/
 release/
+!src/nearfield/primary-vad-v1.onnx
