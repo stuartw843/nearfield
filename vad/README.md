@@ -93,6 +93,17 @@ The default stays at 0.5 because short replies matter most. The full numbers are
 - **Only real-data source is AMI.** The test meetings (ES2004, IS1009, TS3003, EN2002) are held out. Phone lines, other languages and accents will differ.
 - **16 kHz only.** LiveKit resamples for you.
 
+## Try it in the browser
+
+`web/` holds a demo page that runs the same two ONNX files in the browser (onnxruntime-web, one wasm thread, about 0.45x real time). It shows near / far / non-speech live, plays the audio original or filtered, and shows LiveKit's START / END events:
+
+```bash
+python web/serve.py                     # http://localhost:8000, microphone works here
+python web/serve.py --audio calls/      # also list a folder of recordings
+```
+
+The browser port matches the Python package: probabilities within 0.0006, identical labels on every frame, filtered audio within 0.01% RMS.
+
 ## Retraining
 
 Scripts are in `vad/train/`. Model C was trained on a single-GPU RunPod pod.
