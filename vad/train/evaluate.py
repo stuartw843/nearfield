@@ -119,7 +119,14 @@ def load_head(ckpt, dev):
     return m, c["nin"]
 
 
-def ours(m, nin, feats, dev):
+def ours(m, nin, feats, dev, sil=None, audio=None):
+    """Model E (nin 81) also reads Silero: pass its window probabilities (sil) or the audio to compute them."""
+    if nin == 81 and feats.shape[1] == 80:
+        from nearfield.primary_vad import Silero
+        if sil is None:
+            x16 = audio.astype(np.float32) / (32767.0 if audio.dtype == np.int16 else 1.0)
+            sil = Silero().process(x16)
+        feats = np.concatenate([feats, Silero.frames(sil, len(feats))[:, None]], 1)
     x = torch.from_numpy(feats[None, :, :nin].astype(np.float32)).to(dev)
     with torch.no_grad():
         if x.shape[1] <= 20000:
@@ -286,7 +293,7 @@ def run_set(items, m, nin, dev, base, tag):
     tcomp = {k: 0.0 for k in names}
     for feats, audio, near, far, meta in items:
         n = len(audio) // WIN
-        t = time.time(); po = ours(m, nin, feats, dev); tcomp["ours"] += time.time() - t
+        t = time.time(); po = ours(m, nin, feats, dev, audio=audio); tcomp["ours"] += time.time() - t
         pw = to_windows(po, n)
         probs = {"ours": (pw[:, 0], np.maximum(pw[:, 0], pw[:, 1]))}
         for k, f in base.items():

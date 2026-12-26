@@ -37,6 +37,40 @@ DATA = os.environ.get("VAD_DATA", "/workspace/data")
 # V2 (fine-tune for real calls): primary talker up to 1.2 m (laptop / speakerphone), quieter, more phone-band audio,
 # FSD50K dev non-speech sounds as extra negatives
 V2 = os.environ.get("VAD_SIM_V2") == "1"
+# V3 (model E): V2 plus real recorded speech as the primary talker (FLEURS train sentences, MSWC train words, labels
+# from forced alignment), turn-shaped labels (pauses <= 250 ms are speech), real codecs, and Silero's probability per
+# 512-sample window stored with every clip (the head's 81st input)
+V3 = os.environ.get("VAD_SIM_V3") == "1"
+V2 = V2 or V3
+POOLS = os.environ.get("VAD_POOLS", os.path.join(DATA, "pools"))
+
+
+class Pool:
+    """Real recordings + aligned labels, memory-mapped (made by real_train_prep.py)."""
+
+    def __init__(self, name):
+        b = os.path.join(POOLS, f"pool_{name}")
+        self.a = np.load(b + "_audio.npy", mmap_mode="r"); self.l = np.load(b + "_lab.npy", mmap_mode="r")
+        self.i = np.load(b + "_idx.npy")
+
+    def __len__(self):
+        return len(self.i)
+
+    def get(self, k):
+        a0, a1, l0, l1 = self.i[k]
+        return self.a[a0:a1].astype(np.float32) / 32767.0, np.array(self.l[l0:l1], bool)
+
+
+_POOLS = {}
+
+
+def pool(name):
+    if name not in _POOLS:
+        try:
+            _POOLS[name] = Pool(name)
+        except FileNotFoundError:
+            _POOLS[name] = None
+    return _POOLS[name]
 
 
 # ----------------------------------------------------------------------------- source pools
@@ -250,6 +284,33 @@ class Sources:
         x = load(self.words[self.rng.integers(len(self.words))])
         return trim(x, rel_db=25.0, pad=0.06)
 
+    def real_utt(self, max_len):
+        """A real recorded sentence (FLEURS train) cropped at aligned pauses. Returns (audio, labels per frame)."""
+        rng, p = self.rng, pool("fleurs_train")
+        x, lab = p.get(int(rng.integers(len(p))))
+        want = int(SR * rng.uniform(0.4, max(0.5, max_len)))
+        if len(x) > want:
+            off = np.flatnonzero(~lab)
+            s = int(rng.integers(0, len(x) - want))
+            if len(off):
+                s = int(off[np.argmin(np.abs(off * HOP - s))] * HOP)
+            e = s + want
+            oe = off[off * HOP > s + SR * 0.3] if len(off) else off
+            if len(oe):
+                e = int(oe[np.argmin(np.abs(oe * HOP - e))] * HOP)
+            x = x[s:e]; lab = lab[s // HOP: s // HOP + len(x) // HOP]
+        return x, lab
+
+    def real_word(self):
+        """A real recorded single word (MSWC train), with 30-300 ms of its own recording around it."""
+        rng, p = self.rng, pool("mswc_train")
+        x, lab = p.get(int(rng.integers(len(p))))
+        on = np.flatnonzero(lab)
+        if len(on):
+            a = max(0, on[0] - int(rng.uniform(4, 38))); b = min(len(lab), on[-1] + 1 + int(rng.uniform(4, 38)))
+            x, lab = x[a * HOP:b * HOP], lab[a:b]
+        return x, lab
+
     def noise_clip(self, n):
         rng = self.rng
         p = self.noise[rng.integers(len(self.noise))]
@@ -294,15 +355,28 @@ def near_track(src: Sources, rng, mode=None):
     if mode is None:
         mode = rng.choice(["utts", "words", "mixed"], p=[0.45, 0.25, 0.30]) if src.words else "utts"
     x = np.zeros(L, np.float32)
+    lab = np.zeros(T, bool)
     t = int(SR * (rng.uniform(0, 3.0) if rng.random() < 0.8 else 0.0))
     while t < L - int(0.15 * SR):
         use_word = mode in ("words", "isolated") or (mode == "mixed" and rng.random() < 0.5)
-        seg = src.word() if use_word else src.utterance(rng.uniform(0.6, 7.0))
+        sl = None
+        if V3 and use_word and pool("mswc_train") and rng.random() < 0.6:
+            seg, sl = src.real_word()
+        elif V3 and not use_word and pool("fleurs_train") and rng.random() < 0.6:
+            seg, sl = src.real_utt(rng.uniform(0.6, 7.0))
+        else:
+            seg = src.word() if use_word else src.utterance(rng.uniform(0.6, 7.0))
         seg = seg[: L - t]
+        if sl is None:
+            sl = activity(seg)
         seg = seg * 10 ** (rng.uniform(-4, 4) / 20)                   # phrase-to-phrase loudness changes
         x[t:t + len(seg)] += seg
+        f0 = t // HOP; sl = sl[: max(0, min(len(seg) // HOP, T - f0))]
+        lab[f0:f0 + len(sl)] |= sl
         gap = rng.uniform(0.12, 0.6) if (rng.random() < 0.35 and mode != "isolated") else rng.uniform(0.8, 3.0)
         t += len(seg) + int(gap * SR)
+    if V3:
+        return x, fill_gaps(lab, 31)                                    # a turn's pauses <= 250 ms are speech
     return x
 
 
@@ -312,7 +386,10 @@ def far_track(src: Sources, rng):
     end = int(SR * rng.uniform(4, 14))
     t = max(0, t)
     while t < min(end, L) - SR // 5:
-        seg = src.word() if (src.words and rng.random() < 0.15) else src.utterance(rng.uniform(1.0, 8.0))
+        if V3 and pool("fleurs_train") and rng.random() < 0.3:
+            seg = src.real_utt(rng.uniform(1.0, 8.0))[0]
+        else:
+            seg = src.word() if (src.words and rng.random() < 0.15) else src.utterance(rng.uniform(1.0, 8.0))
         seg = seg[: L - t]
         x[t:t + len(seg)] += seg * 10 ** (rng.uniform(-3, 3) / 20)
         t += len(seg) + int(SR * rng.uniform(0.1, 1.5))
@@ -329,7 +406,46 @@ def loudspeaker(x, rng):
 
 
 # ----------------------------------------------------------------------------- channel
+CODECS = [
+    ["-c:a", "libopus", "-b:a", "8k", "-f", "ogg"], ["-c:a", "libopus", "-b:a", "16k", "-f", "ogg"],
+    ["-ar", "8000", "-c:a", "libgsm", "-f", "gsm"], ["-ar", "8000", "-c:a", "pcm_alaw", "-f", "wav"],
+    ["-ar", "8000", "-c:a", "libopencore_amrnb", "-b:a", "12.2k", "-f", "amr"],
+    ["-ar", "8000", "-c:a", "libopencore_amrnb", "-b:a", "5.9k", "-f", "amr"],
+]
+
+
+_CODECS_OK = None
+
+
+def codec(y, rng):
+    """Encode and decode with a real speech codec through ffmpeg (codecs this ffmpeg lacks are skipped)."""
+    import subprocess
+    global _CODECS_OK
+    if _CODECS_OK is None:
+        try:
+            enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=30).stdout
+        except Exception:
+            enc = ""
+        _CODECS_OK = [c for c in CODECS if c[c.index("-c:a") + 1] in enc]
+    if not _CODECS_OK:
+        return y
+    opts = _CODECS_OK[int(rng.integers(len(_CODECS_OK)))]
+    try:
+        enc = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "f32le", "-ar", str(SR), "-ac", "1", "-i", "pipe:0", *opts, "pipe:1"],
+                             input=np.clip(y, -1, 1).astype(np.float32).tobytes(), capture_output=True, timeout=30).stdout
+        dec = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-f", "f32le", "-ar", str(SR), "-ac", "1", "pipe:1"],
+                             input=enc, capture_output=True, timeout=30).stdout
+        z = np.frombuffer(dec, np.float32)
+        if len(z) < len(y) * 0.9:
+            return y
+        return np.pad(z[: len(y)], (0, max(0, len(y) - len(z)))).astype(np.float32)
+    except Exception:
+        return y
+
+
 def channel(y, rng):
+    if V3 and rng.random() < 0.25:
+        y = codec(y, rng)
     if rng.random() < (0.5 if V2 else 0.3):                            # phone line: 8 kHz, maybe mu-law
         y = soxr.resample(y, SR, 8000)
         if rng.random() < 0.5:
@@ -386,7 +502,10 @@ def make_clip(src: Sources, rng, force=None):
     lvl_near = None
     if has_near:
         dry = near_track(src, rng, "isolated" if force == "words" else None)
-        near_lab = activity(dry)[:T]
+        if V3:
+            dry, near_lab = dry
+        else:
+            near_lab = activity(dry)[:T]
         near_wet = conv(dry, rirs["near"][0])
         lvl_near = rng.uniform(-60 if V2 and rng.random() < 0.3 else -42, -12)
         near_wet *= 10 ** ((lvl_near - rms_active_db(near_wet, near_lab)) / 20)
@@ -448,6 +567,7 @@ def make_clip(src: Sources, rng, force=None):
 
 # ----------------------------------------------------------------------------- worker
 _FE = None
+_SIL = None
 
 
 def _init():
@@ -471,6 +591,13 @@ def work(args):
     out = dict(mix=mix, near=near.astype(np.uint8), far=far.astype(np.uint8), meta=json.dumps(meta))
     if keep_audio:
         out["audio"] = (mix * 32767).astype(np.int16)
+    if V3:                                                              # Silero per 512-sample window (model E input)
+        global _SIL
+        if _SIL is None:
+            from nearfield.primary_vad import Silero
+            _SIL = Silero()
+        _SIL.reset()
+        out["sil"] = _SIL.process(mix).astype(np.float16)
     if _FE is not None:                                                 # CPU features in the worker
         out["feats"] = _FE.offline(out.pop("mix")).astype(np.float16)
     return out

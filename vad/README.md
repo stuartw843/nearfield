@@ -119,6 +119,47 @@ What changed, and why:
 - **Quiet sounds triggered near speech.** The head judges by spectral shape, not loudness, so faint low-frequency sounds 30–60 dB below the voice could look like close speech. A level gate (`LevelGate`) was tried and rejected: any absolute floor also drops genuinely quiet callers (FLEURS F1 0.886 → 0.655 at −55 dB, → 0.871 even at −65 dB). The Silero speech check fixes it instead. On the sample calls the spurious near spikes in the first second fall from 0.89 to 0.13 and from 0.40 to 0.05, and false starts on real noise fall from 1.86 to 0.18/min, below Silero. `LevelGate` remains available as an opt-in (`PrimaryVAD(gate=True)`) but is off by default.
 - **Where Silero is still ahead:** turns cut early on phone calls (0.096 vs 0.056 per turn) and frame recall on narrowband speech (0.876 vs 0.934). Closing this needs real telephone training data, not more simulation.
 
+## Model E (experimental, not the default): Silero as an input, real speech in training
+
+The attempt to get clearly ahead of Silero everywhere. Model E is the same head with an 81st input: Silero's probability
+for the 32 ms window holding each frame (frame t gets window t // 4, so it is causal and costs nothing extra in LiveKit,
+where Silero already runs). It was trained from scratch (RunPod RTX 4090, about 2 h, $1.96) on 36k `VAD_SIM_V3=1`
+clips:
+- Primary talkers come 60% of the time from real recordings: FLEURS en_us train sentences (2,378, 6.8 h) and 20k MSWC
+  train words, labelled by forced alignment.
+- Turn-shaped labels: pauses of 250 ms or less count as speech.
+- Real codecs: Opus 8/16 kbps, GSM, G.711 A-law.
+- 5,229 FSD50K dev non-speech clips as negatives.
+- Non-speech frames get 2.2× loss weight.
+
+The checkpoint and settings were picked on dev sets only: FLEURS validation, MSWC dev, held-out FSD50K dev clips, a
+codec-simulated phone version of those, and real MINDS-14 calls in French, German, Spanish, Italian and Dutch. The
+file is `src/nearfield/primary-vad-e-experimental.onnx`; use it with `NEARFIELD_VAD_MODEL=<path>` and
+`VAD.load(speech_check=None)`.
+
+Test results (the same unseen sets as above; `vad/results/real_E_test.json`):
+
+| Set | Silero | D + check (default) | E |
+|---|---|---|---|
+| FLEURS: P / F1 / false per min / early EOS | 0.962 / **0.955** / 0.02 / **0.020** | 0.967 / 0.948 / 0.02 / 0.044 | 0.964 / 0.951 / **0.00** / 0.044 |
+| MINDS-14 phone calls: turn recall / F1 / false per min / early EOS | **1.000** / **0.900** / 0.48 / **0.056** | 0.999 / 0.872 / 0.47 / 0.096 | 0.973 / 0.855 / 0.48 / 0.098 |
+| Words: turn recall / false per min | 0.994 / **0.15** | **0.996** / 0.30 | 0.994 / **0.15** |
+| Real noise, false per min | 0.25 | 0.18 | **0.14** |
+| Mouth sounds, false per min | 4.03 | **2.80** | 3.85 |
+
+Why E is not the default:
+- **It misses 2.7% of turns on real phone calls.** On the real non-English MINDS-14 dev calls every variant also
+  trailed Silero (turn recall 0.984–0.997 vs 1.000). Simulated codecs do not reproduce real telephony.
+- **It is more conservative with background talkers.** On simulated calls with background voices
+  (`vad/results/sim_dev_fusion.txt`), turn recall is 0.910 against D's 0.962 and Silero's 0.890.
+- **Using Silero only for speech presence, with our model vetoing background voices, does not solve it.** Clean audio
+  behaves like Silero, neither better nor worse, but most of the gain with background talkers is lost (turn recall 0.88).
+
+What it would take to lead on every front: real telephone calls with word timings as training data, which no public
+corpus here provides. Recorded voice-agent calls with transcripts and word timings (Speechmatics gives them) are the
+missing piece. Everything else is in place: `real_train_prep.py` builds alignment-labelled pools, and `pod/setup_E.sh`
+and `pod/run_E.sh` rebuild model E end to end.
+
 ## Limits
 
 - **Agent playback is "near".** If the agent's own TTS comes out of a loudspeaker next to the mic (as in the sample calls), it is scored as near speech, as Silero scores it. Use echo cancellation (WebRTC AEC, LiveKit's noise/echo cancellation, a headset) or gate the VAD while the agent speaks.

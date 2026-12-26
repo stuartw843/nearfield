@@ -186,6 +186,43 @@ class Frontend:
         return np.stack(out) if out else np.zeros((0, 2 * N_MELS), np.float32)
 
 
+SILERO_FILE = "silero_vad.onnx"
+
+
+class Silero:
+    """Silero VAD (MIT licence, the model file LiveKit's Silero plugin ships): one speech probability per 512-sample
+    window, any chunk size in. Model E reads it as an input: frame t (8 ms, centred on sample 128 t) gets the window
+    t // 4, which is always complete by the time frame t's Nearfield features are, so nothing waits on it."""
+
+    WIN = 512
+
+    def __init__(self, session=None, threads: int = 1):
+        self._s = session or _session(str(Path(__file__).with_name(SILERO_FILE)), threads)
+        self._sr = np.array(SR, dtype=np.int64)
+        self.reset()
+
+    def reset(self) -> None:
+        self._state = np.zeros((2, 1, 128), np.float32)
+        self._ctx = np.zeros(64, np.float32)
+        self._buf = np.zeros(0, np.float32)
+
+    def process(self, audio: np.ndarray) -> np.ndarray:
+        self._buf = np.concatenate([self._buf, np.asarray(audio, np.float32)])
+        out = []
+        while len(self._buf) >= self.WIN:
+            x = np.concatenate([self._ctx, self._buf[: self.WIN]])[None]
+            p, self._state = self._s.run(None, {"input": x, "state": self._state, "sr": self._sr})
+            out.append(float(p[0, 0])); self._ctx = x[0, -64:]; self._buf = self._buf[self.WIN:]
+        return np.array(out, np.float32)
+
+    @staticmethod
+    def frames(win_probs: np.ndarray, n_frames: int) -> np.ndarray:
+        """Window probabilities -> the per-frame input of a model-E head (frame t gets window t // 4)."""
+        w = np.asarray(win_probs, np.float32)
+        idx = np.minimum(np.arange(n_frames) // 4, max(len(w) - 1, 0))
+        return w[idx] if len(w) else np.zeros(n_frames, np.float32)
+
+
 def head_path() -> str:
     return os.environ.get("NEARFIELD_VAD_MODEL") or str(Path(__file__).with_name(HEAD_FILE))
 
@@ -201,7 +238,8 @@ class PrimaryVAD:
     gate: optional level gate on near speech (True = LevelGate() defaults, False/None = off (default), or a LevelGate).
         Off by default: on real recordings an absolute level floor also removes genuinely quiet callers
         (FLEURS read speech: F1 0.886 -> 0.655 with the -55 dB floor) for little gain on real noise.
-    Pass sessions=(nearfield_session, head_session) to share loaded models between many streams.
+    Pass sessions=(nearfield_session, head_session[, silero_session]) to share loaded models between many streams.
+    A head with 81 inputs (model E) also reads Silero's probability; Silero then runs inside this class.
     """
 
     LABELS = ("non-speech", "near", "far")
@@ -211,18 +249,24 @@ class PrimaryVAD:
         if primary not in ("near", "any"):
             raise ValueError("primary must be 'near' or 'any'")
         self.primary = primary
-        nf, hd = sessions if sessions is not None else (None, None)
+        nf, hd = sessions[:2] if sessions is not None else (None, None)
         self._fe = Frontend(threads=threads, session=nf)
         self._head = hd or _session(head_model or head_path(), threads)
         shp = {i.name: i.shape for i in self._head.get_inputs()}
         self._shapes = {k: [d if isinstance(d, int) else 1 for d in v] for k, v in shp.items() if k != "feats"}
+        self.uses_silero = shp["feats"][-1] == 2 * N_MELS + 1
+        sil = sessions[2] if sessions is not None and len(sessions) > 2 else None
+        self._sil = Silero(session=sil, threads=threads) if self.uses_silero else None
         self._gate = LevelGate() if gate is True else (gate or None)
         self.reset()
 
     @staticmethod
     def load_sessions(threads: int = 1, head_model: str | None = None):
         from .weights import model_path as _mp
-        return _session(_mp("fast"), threads), _session(head_model or head_path(), threads)
+        hd = _session(head_model or head_path(), threads)
+        if hd.get_inputs()[0].shape[-1] == 2 * N_MELS + 1:
+            return _session(_mp("fast"), threads), hd, _session(str(Path(__file__).with_name(SILERO_FILE)), threads)
+        return _session(_mp("fast"), threads), hd
 
     def reset(self) -> None:
         self._fe.reset()
@@ -230,11 +274,25 @@ class PrimaryVAD:
         self.last_near = np.zeros(0, np.float32)
         self.last_far = np.zeros(0, np.float32)
         self._p = 0.0
+        self._t = 0                                         # frames output so far
+        self._silw = np.zeros(0, np.float32); self._silw0 = 0  # Silero windows kept, index of the first one
+        if self._sil is not None:
+            self._sil.reset()
         if self._gate is not None:
             self._gate.reset()
 
     def process(self, audio: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         f = self._fe.step(audio)
+        if self._sil is not None:
+            self._silw = np.concatenate([self._silw, self._sil.process(audio)])
+            if len(f):
+                k = (self._t + np.arange(len(f))) // 4 - self._silw0
+                k = np.clip(k, 0, len(self._silw) - 1)
+                f = np.concatenate([f, self._silw[k][:, None]], 1)
+                drop = max(0, (self._t + len(f)) // 4 - self._silw0 - 1)
+                self._silw = self._silw[drop:]; self._silw0 += drop
+            self.last_silero = self._silw[-1] if len(self._silw) else 0.0
+        self._t += len(f)
         if len(f) == 0:
             self.last_near = self.last_far = np.zeros(0, np.float32)
             return self.last_near, self.last_far

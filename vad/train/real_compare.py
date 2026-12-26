@@ -39,7 +39,7 @@ def main():
                 if feats is None:
                     feats = list(np.load(f, allow_pickle=True)["feats"])
                 m, nin = E.load_head(ck, "cpu")
-                ours = [E.ours(m, nin, x, "cpu") for x in feats]
+                ours = [E.ours(m, nin, x, "cpu", sil=np.asarray(C["base"]["silero"][i])) for i, x in enumerate(feats)]
                 pickle.dump(ours, open(cp, "wb"))
             D = dict(C, ours=ours)
             r[tag] = RE.score(D, RE.ours_windows(D), a.thr)

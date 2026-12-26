@@ -1,0 +1,13 @@
+-    silero   P=0.649 R=0.809 F1=0.720 turnR=0.890 fpm=2.48 eEOS=0.087 eou=0.646
+D    ours     P=0.817 R=0.814 F1=0.816 turnR=0.962 fpm=2.33 eEOS=0.083 eou=0.824
+D    veto0.0  P=0.832 R=0.740 F1=0.784 turnR=0.876 fpm=2.07 eEOS=0.134 eou=0.742
+D    veto0.2  P=0.804 R=0.766 F1=0.785 turnR=0.884 fpm=2.34 eEOS=0.117 eou=0.731
+D    veto0.4  P=0.768 R=0.784 F1=0.776 turnR=0.889 fpm=2.60 eEOS=0.110 eou=0.697
+D    or0.2    P=0.769 R=0.845 F1=0.805 turnR=0.971 fpm=2.85 eEOS=0.076 eou=0.779
+D    check    P=0.854 R=0.762 F1=0.805 turnR=0.893 fpm=1.74 eEOS=0.117 eou=0.765
+E3b  ours     P=0.871 R=0.716 F1=0.786 turnR=0.910 fpm=1.46 eEOS=0.134 eou=0.819
+E3b  veto0.0  P=0.834 R=0.708 F1=0.766 turnR=0.863 fpm=1.79 eEOS=0.138 eou=0.748
+E3b  veto0.2  P=0.809 R=0.740 F1=0.773 turnR=0.879 fpm=2.21 eEOS=0.129 eou=0.748
+E3b  veto0.4  P=0.787 R=0.765 F1=0.776 turnR=0.880 fpm=2.36 eEOS=0.106 eou=0.725
+E3b  or0.2    P=0.801 R=0.784 F1=0.793 turnR=0.939 fpm=2.42 eEOS=0.121 eou=0.810
+E3b  check    P=0.883 R=0.688 F1=0.773 turnR=0.864 fpm=1.19 eEOS=0.138 eou=0.762

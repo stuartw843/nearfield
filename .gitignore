@@ -9,3 +9,5 @@ build/
 *.egg-info/
 release/
 !src/nearfield/primary-vad-v2.onnx
+!src/nearfield/silero_vad.onnx
+!src/nearfield/primary-vad-e-experimental.onnx

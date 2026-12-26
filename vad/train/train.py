@@ -18,12 +18,18 @@ import torch.nn.functional as F
 from model import Head
 
 
-def load(pattern):
+def load(pattern, silero=False):
+    """silero=True: append Silero's probability as an 81st input (frame t gets window t // 4; model E)."""
     fs = sorted(glob.glob(pattern))
     X, N, Fa = [], [], []
     for f in fs:
         d = np.load(f)
-        X.append(d["feats"]); N.append(d["near"]); Fa.append(d["far"])
+        x = d["feats"]
+        if silero:
+            T = x.shape[1]
+            idx = np.minimum(np.arange(T) // 4, d["sil"].shape[1] - 1)
+            x = np.concatenate([x, d["sil"][:, idx, None].astype(x.dtype)], 2)
+        X.append(x); N.append(d["near"]); Fa.append(d["far"])
     return np.concatenate(X), np.concatenate(N), np.concatenate(Fa)
 
 
@@ -54,14 +60,16 @@ def main():
     ap.add_argument("--no-sep", action="store_true")
     ap.add_argument("--far-w", type=float, default=0.5)
     ap.add_argument("--init", default=None, help="fine-tune from this checkpoint (keeps its normalisation)")
+    ap.add_argument("--neg-w", type=float, default=1.0, help="loss weight on frames without near speech (fewer false starts)")
+    ap.add_argument("--silero", action="store_true", help="Silero's probability as an extra input (model E)")
     ap.add_argument("--short-w", type=float, default=1.0, help="loss weight on short near segments (<1 s) and on onsets")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(0)
 
-    Xtr, Ntr, Ftr = load(os.path.join(a.feats, "train_*.npz"))
-    Xdv, Ndv, Fdv = load(os.path.join(a.feats, "dev_*.npz"))
+    Xtr, Ntr, Ftr = load(os.path.join(a.feats, "train_*.npz"), a.silero)
+    Xdv, Ndv, Fdv = load(os.path.join(a.feats, "dev_*.npz"), a.silero)
     if a.no_sep:
         Xtr, Xdv = Xtr[..., :40].copy(), Xdv[..., :40].copy()
     nin = Xtr.shape[-1]
@@ -103,13 +111,18 @@ def main():
             b = perm[i * a.bs:(i + 1) * a.bs]
             x = Xg[b].to(dev).float(); yn = Ng[b].to(dev).float(); yf = Fg[b].to(dev).float()
             wn = torch.where(Wg[b].to(dev) == 2, a.short_w, 1.0)
+            if a.neg_w != 1.0:
+                wn = torch.where(Ng[b].to(dev) == 0, a.neg_w, wn)
             # feature-space augmentation: overall level (same offset on input and separated bands), band dropout
-            x = x + (torch.rand(len(b), 1, 1, device=dev) * 6 - 3)
+            nm = 80 if nin >= 80 else 40                            # mel columns (Silero's column is not a level)
+            x[:, :, :nm] = x[:, :, :nm] + (torch.rand(len(b), 1, 1, device=dev) * 6 - 3)
             if np.random.rand() < 0.3:
                 f0 = np.random.randint(0, 40 - 6); w = np.random.randint(1, 6)
                 x[:, :, f0:f0 + w] = x[:, :, f0:f0 + w].mean()
-                if nin == 80:
+                if nin >= 80:
                     x[:, :, 40 + f0:40 + f0 + w] = x[:, :, 40 + f0:40 + f0 + w].mean()
+            if nin == 81 and np.random.rand() < 0.15:               # Silero sometimes wrong or flat: keep the head's own evidence
+                x[:, :, 80] = x[:, :, 80] * torch.rand(len(b), 1, device=dev)
             s = np.random.randint(0, 300)                           # start some sequences mid-call
             x, yn, yf, wn = x[:, s:], yn[:, s:], yf[:, s:], wn[:, s:]
             lo = m(x)

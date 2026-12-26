@@ -74,12 +74,13 @@ def room_tone(x, n, rng, excl=None):
 
 # ------------------------------------------------------------------ forced alignment (MMS-300m CTC, Viterbi)
 class Aligner:
-    def __init__(self, path, threads=4):
+    def __init__(self, path, threads=4, device="cpu"):
         import torch
         from transformers import Wav2Vec2ForCTC
         torch.set_num_threads(threads)
         self.torch = torch
-        self.m = Wav2Vec2ForCTC.from_pretrained(path).eval()
+        self.dev = device
+        self.m = Wav2Vec2ForCTC.from_pretrained(path).eval().to(device)
         self.vocab = json.load(open(os.path.join(path, "vocab.json")))
 
     def words(self, x, text):
@@ -97,7 +98,7 @@ class Aligner:
             return [], -99.0
         with self.torch.no_grad():
             v = (x - x.mean()) / (x.std() + 1e-7)
-            lp = self.torch.log_softmax(self.m(self.torch.from_numpy(v)[None]).logits[0], -1).numpy()
+            lp = self.torch.log_softmax(self.m(self.torch.from_numpy(v)[None].to(self.dev)).logits[0].float(), -1).cpu().numpy()
         T, L = len(lp), len(toks)
         S = 2 * L + 1
         ext = np.zeros(S, int); ext[1::2] = toks
