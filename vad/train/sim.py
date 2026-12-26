@@ -34,13 +34,16 @@ from nearfield.primary_vad import SR, HOP, N_FFT, Frontend, frame_db  # noqa: E4
 L = 10 * SR
 T = L // HOP
 DATA = os.environ.get("VAD_DATA", "/workspace/data")
+# V2 (fine-tune for real calls): primary talker up to 1.2 m (laptop / speakerphone), quieter, more phone-band audio,
+# FSD50K dev non-speech sounds as extra negatives
+V2 = os.environ.get("VAD_SIM_V2") == "1"
 
 
 # ----------------------------------------------------------------------------- source pools
 def build_index(data=DATA):
     idx = {}
     ls = lambda pat: sorted(glob.glob(os.path.join(data, pat), recursive=True))
-    idx["speech_train"] = ls("LibriSpeech/train-clean-100/**/*.flac") + ls("ls500/LibriSpeech/train-other-500/**/*.flac")
+    idx["speech_train"] = ls("LibriSpeech/train-clean-100/**/*.flac") + ls("ls500/LibriSpeech/train-other-500/**/*.flac") + ls("ls100/LibriSpeech/train-clean-100/**/*.flac")
     idx["speech_test"] = ls("LibriSpeech/test-clean/**/*.flac")
     idx["speech_dev"] = ls("LibriSpeech/dev-clean/**/*.flac")
     sc = os.path.join(data, "sc")
@@ -82,6 +85,10 @@ def build_index(data=DATA):
     idx["event_test"] = [p for p in esc if meta.get(os.path.basename(p), (1, ""))[0] == 5]
     idx["desk_train"] = [p for p in idx["event_train"] if meta.get(os.path.basename(p), (0, ""))[1] in vocal]
     idx["desk_test"] = [p for p in idx["event_test"] if meta.get(os.path.basename(p), (0, ""))[1] in vocal]
+    if V2:
+        fn, fv = ls("fsd_dev/noise/*.wav"), ls("fsd_dev/vocal/*.wav")
+        idx["event_train"] += fn + fv
+        idx["desk_train"] += fv
     return idx
 
 
@@ -323,7 +330,7 @@ def loudspeaker(x, rng):
 
 # ----------------------------------------------------------------------------- channel
 def channel(y, rng):
-    if rng.random() < 0.3:                                             # phone line: 8 kHz, maybe mu-law
+    if rng.random() < (0.5 if V2 else 0.3):                            # phone line: 8 kHz, maybe mu-law
         y = soxr.resample(y, SR, 8000)
         if rng.random() < 0.5:
             mu = 255.0
@@ -361,7 +368,7 @@ def make_clip(src: Sources, rng, force=None):
     """Returns mixture (L,), near (T,) bool, far (T,) bool, meta dict.
     force="words": an evaluation call where the primary speaker only says isolated one-word answers."""
     has_near = rng.random() < 0.75 or force == "words"
-    nfar = rng.choice([0, 1, 2, 3, 5], p=[0.40, 0.33, 0.12, 0.08, 0.07])
+    nfar = rng.choice([0, 1, 2, 3, 5], p=[0.55, 0.25, 0.10, 0.05, 0.05] if V2 else [0.40, 0.33, 0.12, 0.08, 0.07])
     if force == "words":
         nfar = rng.choice([0, 1], p=[0.6, 0.4])
     if not has_near and nfar == 0 and rng.random() < 0.5:
@@ -369,7 +376,7 @@ def make_clip(src: Sources, rng, force=None):
     nnoise = rng.choice([0, 1, 2], p=[0.15, 0.6, 0.25])
     noise_near = [rng.random() < 0.3 for _ in range(nnoise)]
     desk = rng.random() < 0.35                                          # cough / laugh / typing at the mic
-    near_d = float(np.exp(rng.uniform(np.log(0.03), np.log(0.8)))) if has_near else None
+    near_d = float(np.exp(rng.uniform(np.log(0.03), np.log(1.2 if V2 else 0.8)))) if has_near else None
     rirs, rt60 = room_rirs(rng, near_d, nfar, sum(noise_near) + int(desk), nnoise - sum(noise_near))
 
     mix = np.zeros(L, np.float32)
@@ -381,7 +388,7 @@ def make_clip(src: Sources, rng, force=None):
         dry = near_track(src, rng, "isolated" if force == "words" else None)
         near_lab = activity(dry)[:T]
         near_wet = conv(dry, rirs["near"][0])
-        lvl_near = rng.uniform(-42, -12)
+        lvl_near = rng.uniform(-60 if V2 and rng.random() < 0.3 else -42, -12)
         near_wet *= 10 ** ((lvl_near - rms_active_db(near_wet, near_lab)) / 20)
         mix += near_wet
     ref = lvl_near if has_near else rng.uniform(-45, -20)
@@ -404,7 +411,7 @@ def make_clip(src: Sources, rng, force=None):
     noise = np.zeros(L, np.float32)
     i_nn = i_nf = 0
     for k in range(nnoise):
-        n = src.noise_clip(L) if rng.random() < 0.7 or not src.event else src.events(L, src.event)
+        n = src.noise_clip(L) if rng.random() < (0.45 if V2 else 0.7) or not src.event else src.events(L, src.event)
         if noise_near[k]:
             h = rirs["nnear"][i_nn]; i_nn += 1
         else:

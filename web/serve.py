@@ -33,6 +33,14 @@ def fetch_ort() -> None:
             urllib.request.urlretrieve(url, p)
 
 
+def model_file(name):
+    if name == "silero_vad":                    # the speech check: the LiveKit Silero plugin's own model file
+        import importlib.util                   # (located without importing the plugin, which must load on the main thread)
+        spec = importlib.util.find_spec("livekit.plugins.silero")
+        return Path(spec.submodule_search_locations[0]) / "resources" / "silero_vad.onnx"
+    return PKG / f"{name}.onnx"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8000)
@@ -60,9 +68,9 @@ def main() -> None:
             p = self.path.split("?")[0]
             if p.startswith("/models/") and p.endswith(".js"):
                 name = os.path.basename(p)[:-3]
-                key = {"nearfield-v2.3.1": "nearfield", "primary-vad-v1": "head"}.get(name)
+                key = {"nearfield-v2.3.1": "nearfield", "primary-vad-v2": "head", "silero_vad": "silero"}.get(name)
                 if key:
-                    b64 = base64.b64encode((PKG / f"{name}.onnx").read_bytes()).decode()
+                    b64 = base64.b64encode(model_file(name).read_bytes()).decode()
                     body = f"(window.NF_MODELS=window.NF_MODELS||{{}}).{key}=\"{b64}\";\n".encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "text/javascript")

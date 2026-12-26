@@ -27,7 +27,7 @@ from .core import HOP, N_BINS, N_FFT, SR
 
 N_MELS = 40
 LOOK = 2                                                   # Nearfield "fast" look-ahead in frames
-HEAD_FILE = "primary-vad-v1.onnx"
+HEAD_FILE = "primary-vad-v2.onnx"
 THRESHOLD = 0.5                                            # default activation threshold (Silero's); 0.6 = fewer false starts, more missed one-word replies
 _WIN = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(N_FFT) / N_FFT)).astype(np.float32)
 
@@ -74,6 +74,43 @@ def frame_db(x: np.ndarray) -> np.ndarray:
     return 10 * np.log10(e + 1e-12)
 
 
+def spec_db(Z: np.ndarray) -> np.ndarray:
+    """(T, 257) spectrum of Hann-windowed 512-sample frames -> frame level in dBFS (mean square of the frame)."""
+    p = (Z.real.astype(np.float64) ** 2 + Z.imag.astype(np.float64) ** 2).sum(-1)
+    return 10 * np.log10(p / (N_FFT * N_FFT * 0.375) * 2 + 1e-12)
+
+
+class LevelGate:
+    """Scales the near-speech probability down for frames far quieter than the caller.
+
+    The head judges by spectral shape, not loudness, so a faint low-frequency sound (breath, mic handling, rumble,
+    30-60 dB below the caller's voice) can look like close-talk speech. The caller's speech level is tracked from frames
+    the gated model calls near; a frame passes if its level (max over the last 100 ms) reaches
+    max(floor_db, caller_level - rel_db), and fades to zero over `ramp_db` below that.
+    """
+
+    def __init__(self, floor_db: float = -55.0, rel_db: float = 30.0, ramp_db: float = 6.0, hold: int = 12,
+                 decay_db: float = 0.01):
+        self.floor_db, self.rel_db, self.ramp_db, self.hold, self.decay_db = floor_db, rel_db, ramp_db, hold, decay_db
+        self.reset()
+
+    def reset(self) -> None:
+        self.ref: float | None = None
+        self._hist = np.full(self.hold + 1, -120.0)
+        self._i = 0
+
+    def __call__(self, db: np.ndarray, near: np.ndarray) -> np.ndarray:
+        out = np.asarray(near, np.float32).copy()
+        for k in range(len(out)):
+            self._hist[self._i % len(self._hist)] = db[k]; self._i += 1
+            lv = self._hist.max()
+            g = self.floor_db if self.ref is None else max(self.floor_db, self.ref - self.rel_db)
+            out[k] *= float(np.clip((lv - g) / self.ramp_db + 1.0, 0.0, 1.0))
+            if out[k] >= 0.5:
+                self.ref = db[k] if self.ref is None else max(float(db[k]), self.ref - self.decay_db)
+        return out
+
+
 def _session(path: str, threads: int = 1):
     import onnxruntime as ort
     o = ort.SessionOptions()
@@ -102,6 +139,8 @@ class Frontend:
         self._buf = np.zeros(N_FFT // 2, np.float32)
         self._hist: list[np.ndarray] = []
         self._xm_hist: list[np.ndarray] = []
+        self._db_hist: list[float] = []
+        self.last_db = np.zeros(0)
 
     @staticmethod
     def _ri(Z):
@@ -137,12 +176,13 @@ class Frontend:
                 Xd[t] = self._hist.pop(0)
         y, self._state = self._sess.run(None, {"x": self._ri(X), "xd": self._ri(Xd), "state": self._state})
         Y = y[..., 0] + 1j * y[..., 1]
-        xm, ym = logmel(X), logmel(Y)
-        out = []
+        xm, ym, dbs = logmel(X), logmel(Y), spec_db(X)
+        out, lv = [], []
         for t in range(n):
-            self._xm_hist.append(xm[t])
+            self._xm_hist.append(xm[t]); self._db_hist.append(dbs[t])
             if len(self._xm_hist) > LOOK:
-                out.append(np.concatenate([self._xm_hist.pop(0), ym[t]]))
+                out.append(np.concatenate([self._xm_hist.pop(0), ym[t]])); lv.append(self._db_hist.pop(0))
+        self.last_db = np.array(lv)
         return np.stack(out) if out else np.zeros((0, 2 * N_MELS), np.float32)
 
 
@@ -158,12 +198,16 @@ class PrimaryVAD:
     >>> near, far = vad.process(x)  # per-frame probabilities (8 ms frames) for the frames completed by x
 
     primary: "near" (default) scores only the voice close to the mic; "any" scores any speech, near or far.
+    gate: optional level gate on near speech (True = LevelGate() defaults, False/None = off (default), or a LevelGate).
+        Off by default: on real recordings an absolute level floor also removes genuinely quiet callers
+        (FLEURS read speech: F1 0.886 -> 0.655 with the -55 dB floor) for little gain on real noise.
     Pass sessions=(nearfield_session, head_session) to share loaded models between many streams.
     """
 
     LABELS = ("non-speech", "near", "far")
 
-    def __init__(self, primary: str = "near", threads: int = 1, sessions=None, head_model: str | None = None):
+    def __init__(self, primary: str = "near", threads: int = 1, sessions=None, head_model: str | None = None,
+                 gate: "LevelGate | bool | None" = False):
         if primary not in ("near", "any"):
             raise ValueError("primary must be 'near' or 'any'")
         self.primary = primary
@@ -172,6 +216,7 @@ class PrimaryVAD:
         self._head = hd or _session(head_model or head_path(), threads)
         shp = {i.name: i.shape for i in self._head.get_inputs()}
         self._shapes = {k: [d if isinstance(d, int) else 1 for d in v] for k, v in shp.items() if k != "feats"}
+        self._gate = LevelGate() if gate is True else (gate or None)
         self.reset()
 
     @staticmethod
@@ -185,6 +230,8 @@ class PrimaryVAD:
         self.last_near = np.zeros(0, np.float32)
         self.last_far = np.zeros(0, np.float32)
         self._p = 0.0
+        if self._gate is not None:
+            self._gate.reset()
 
     def process(self, audio: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         f = self._fe.step(audio)
@@ -194,7 +241,10 @@ class PrimaryVAD:
         out = self._head.run(None, {"feats": f[None].astype(np.float32), **self._st})
         p = out[0][0]
         self._st = dict(zip(self._st.keys(), out[1:]))
-        self.last_near, self.last_far = p[:, 0].copy(), p[:, 1].copy()
+        near = p[:, 0].copy()
+        if self._gate is not None:
+            near = self._gate(self._fe.last_db, near)
+        self.last_near, self.last_far = near, p[:, 1].copy()
         return self.last_near, self.last_far
 
     def __call__(self, audio: np.ndarray) -> float:

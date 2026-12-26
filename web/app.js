@@ -1,14 +1,15 @@
 // Demo page controller: sources (recordings, file, mic), real-time pump, playback (original / filtered), timeline.
 {
 const $ = id => document.getElementById(id);
-const { Engine, EventLogic, SR, HOP } = window.Nearfield;
+const { Engine, EventLogic, Silero, SR, HOP } = window.Nearfield;
 const SPAN = 8;                       // seconds of timeline on screen
 const AHEAD = 0.35;                   // file mode: process this far ahead of what you hear
 const CHUNK = 512;                    // 32 ms, as LiveKit feeds Silero
 
 let engine = null, ctx = null, gRaw = null, gClean = null;
 let run = null;                       // the current source run
-let hearClean = false, primary = 'near', thr = 0.5, current = null;
+let hearClean = false, primary = 'near', thr = 0.5, current = null, check = true, silero = null;
+const CHECK = 0.5;                                           // speech check: near x min(1, silero / 0.5), as nearfield.livekit
 
 // ---------- growing float buffer ----------
 class Grow {
@@ -62,8 +63,10 @@ async function loadModels() {
   const opt = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };
   const nf = await ort.InferenceSession.create(await modelBytes('nearfield-v2.3.1', 'nearfield', 'Nearfield (2.5 MB)'), opt);
   status('Loading the VAD head…');
-  const hd = await ort.InferenceSession.create(await modelBytes('primary-vad-v1', 'head', 'the VAD head (1.1 MB)'), opt);
-  engine = new Engine(ort, nf, hd);
+  const hd = await ort.InferenceSession.create(await modelBytes('primary-vad-v2', 'head', 'the VAD head (1.1 MB)'), opt);
+  status('Loading the speech check (Silero, 2.3 MB)…');
+  const sv = await ort.InferenceSession.create(await modelBytes('silero_vad', 'silero', 'the speech check (Silero, 2.3 MB)'), opt);
+  engine = new Engine(ort, nf, hd); silero = new Silero(ort, sv);
 }
 
 // ---------- audio ----------
@@ -100,7 +103,7 @@ async function decode(bytes) {
 
 // ---------- a run: what has been processed so far ----------
 function newRun(kind, name) {
-  return { kind, name, src: new Grow(), clean: new Grow(), pos: 0, near: [], far: [], wNear: [], wAny: [], speak: [], events: [],
+  return { kind, name, src: new Grow(), clean: new Grow(), pos: 0, near: [], far: [], wNear: [], wAny: [], sil: [], speak: [], events: [],
     logic: new EventLogic({ act: thr }), nodes: [], t0: 0, busy: false, done: false, flushed: false, cpu: 0, audio: 0, timer: 0 };
 }
 function ingest(r) {
@@ -114,8 +117,15 @@ function ingest(r) {
   }
   R.clean.push(r.clean);
 }
+// the window a content window is ready in (one later): its Silero probability scales the near probability
+function checked(R, w, p) {
+  if (!check) return p;
+  const s = R.sil[w + 1] ?? R.sil[w] ?? 1;
+  return p * Math.min(1, s / CHECK);
+}
+const nearC = (R, f) => checked(R, Math.floor(f / 4), R.near[f]);   // per 8 ms frame, for the label strip
 function stepLogic(R, w) {
-  const ev = R.logic.step(primary === 'near' ? R.wNear[w] : R.wAny[w]);
+  const ev = R.logic.step(checked(R, w, primary === 'near' ? R.wNear[w] : R.wAny[w]));
   R.speak.push(R.logic.speaking);
   if (ev) R.events.push({ t: (w + 1) * 0.032, ev });
 }
@@ -127,14 +137,15 @@ function relabel() {                                         // threshold or mod
 
 async function step(chunk) {
   const t = performance.now();
-  const r = await engine.process(chunk);
+  const r = await engine.process(chunk), s = await silero.process(chunk);
+  run.sil.push(...s);
   run.cpu += performance.now() - t; run.audio += chunk.length / SR * 1000;
   ingest(r); return r;
 }
 
 // ---------- file / recording playback ----------
 async function playFile(x, name) {
-  stop(); ensureCtx(); engine.reset();
+  stop(); ensureCtx(); engine.reset(); silero.reset();
   run = newRun('file', name); run.src.push(x); run.len = x.length;
   run.t0 = ctx.currentTime + 0.25; run.timer = setInterval(pumpFile, 25);
   $('play').disabled = true; $('stop').disabled = false;
@@ -183,7 +194,7 @@ function resampler(from) {                                   // simple anti-alia
 }
 async function startMic() {
   if (run && run.kind === 'mic' && !run.stopped) { stop(); return; }
-  stop(); ensureCtx(); engine.reset();
+  stop(); ensureCtx(); engine.reset(); silero.reset();
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } });
@@ -254,9 +265,9 @@ function draw() {
     const amp = Math.min(1, Math.sqrt(e / HOP) * 4) * hWave / 2; g2.fillRect(xs(f * HOP / SR), mid - amp, Math.max(1, fw), amp * 2 + 1);
   }
   // probabilities
-  for (const [arr, col, fill] of [[R.far, C.far, false], [R.near, C.near, true]]) {
+  for (const [arr, col, fill] of [[f => R.far[f], C.far, false], [f => nearC(R, f), C.near, true]]) {
     g2.beginPath();
-    for (let f = f0; f < nF; f++) { const x = xs(f * HOP / SR), y = yP + hP * (1 - arr[f]); f === f0 ? g2.moveTo(x, y) : g2.lineTo(x, y); }
+    for (let f = f0; f < nF; f++) { const x = xs(f * HOP / SR), y = yP + hP * (1 - arr(f)); f === f0 ? g2.moveTo(x, y) : g2.lineTo(x, y); }
     g2.strokeStyle = col; g2.lineWidth = 2; g2.stroke();
     if (fill && nF > f0) { g2.lineTo(xs((nF - 1) * HOP / SR), yP + hP); g2.lineTo(xs(f0 * HOP / SR), yP + hP); g2.closePath(); g2.globalAlpha = 0.12; g2.fillStyle = col; g2.fill(); g2.globalAlpha = 1; }
   }
@@ -269,7 +280,7 @@ function draw() {
     }
   };
   const fx = f => xs(f * HOP / SR);
-  if (nF > f0) runs(f0, nF, f => R.near[f] >= thr ? C.near : R.far[f] >= thr ? C.far : C.none, yLab, hLab, fx);
+  if (nF > f0) runs(f0, nF, f => nearC(R, f) >= thr ? C.near : R.far[f] >= thr ? C.far : C.none, yLab, hLab, fx);
   const nW = Math.min(R.speak.length, Math.floor(nF / 4)), k0 = Math.floor(f0 / 4);
   if (nW > k0) runs(k0, nW, k => R.speak[k] ? C.ink : null, yLk, hLk, k => xs(k * 0.032));
   // playhead
@@ -279,7 +290,7 @@ function draw() {
 let lastEv = -1;
 function updateSlab(R, nF, nW, phs) {
   if (!R || nF < 1) return;
-  let a = 0, b = 0, k = 0; for (let f = Math.max(0, nF - 4); f < nF; f++) { a += R.near[f]; b += R.far[f]; k++; }
+  let a = 0, b = 0, k = 0; for (let f = Math.max(0, nF - 4); f < nF; f++) { a += nearC(R, f); b += R.far[f]; k++; }
   const near = a / k, far = b / k;
   const lab = near >= thr ? ['Near speech', '#1f5eff'] : far >= thr ? ['Background', '#c85f00'] : ['No speech', '#8a939c'];
   if ($('label').textContent !== lab[0]) { $('label').textContent = lab[0]; $('dot').style.background = lab[1]; }
@@ -330,13 +341,14 @@ function showStage() {
 }
 
 // ---------- remembered settings ----------
-function save() { try { localStorage.setItem('nf-vad-demo', JSON.stringify({ hearClean, primary, thr })); } catch (e) {} }
+function save() { try { localStorage.setItem('nf-vad-demo', JSON.stringify({ hearClean, primary, thr, check })); } catch (e) {} }
 function restore() {
   try {
     const s = JSON.parse(localStorage.getItem('nf-vad-demo') || '{}');
     if (typeof s.thr === 'number') { thr = s.thr; $('thr').value = thr; $('thrV').textContent = thr.toFixed(2); }
     if (s.primary === 'any') setPrimary('any');
     if (s.hearClean) setHear(true);
+    if (s.check === false) setCheck(false);
   } catch (e) {}
 }
 function setPrimary(p) {
@@ -344,7 +356,14 @@ function setPrimary(p) {
   relabel(); lastEv = -1; save();
 }
 
+function setCheck(c) {
+  check = c; $('chkOn').setAttribute('aria-pressed', c); $('chkOff').setAttribute('aria-pressed', !c);
+  relabel(); lastEv = -1; save();
+}
+
 // ---------- wiring ----------
+$('chkOn').addEventListener('click', () => setCheck(true));
+$('chkOff').addEventListener('click', () => setCheck(false));
 $('hearRaw').addEventListener('click', () => setHear(false));
 $('hearClean').addEventListener('click', () => setHear(true));
 $('primNear').addEventListener('click', () => setPrimary('near'));
@@ -357,6 +376,10 @@ $('file').addEventListener('change', e => openFile(e.target.files[0]));
 addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('drop'); });
 addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('drop'); });
 addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('drop'); openFile(e.dataTransfer.files[0]); });
+
+// test hook: Silero probabilities for a whole file (parity with the LiveKit plugin)
+window.__silTest = async url => { const x = await decode(await fetchBytes(url, 'test')); silero.reset(); return silero.process(x); };
+window.__run = () => run;
 
 // test hook: process a whole file offline in 512-sample chunks (used to check parity with the Python package)
 window.__nfTest = async url => {

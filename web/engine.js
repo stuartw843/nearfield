@@ -181,6 +181,25 @@
     }
   }
 
+  // ---- Silero VAD (the LiveKit plugin's model), one probability per 512-sample window, 64 samples of context ----
+  class Silero {
+    constructor(ort, session) { this.ort = ort; this.s = session; this.reset(); }
+    reset() { this.state = new Float32Array(2 * 128); this.ctx = new Float32Array(64); this.buf = new Float32Array(0); }
+    async process(audio) {
+      const T = this.ort.Tensor, out = [];
+      const b = new Float32Array(this.buf.length + audio.length); b.set(this.buf); b.set(audio, this.buf.length);
+      let o = 0;
+      for (; o + 512 <= b.length; o += 512) {
+        const inp = new Float32Array(576); inp.set(this.ctx); inp.set(b.subarray(o, o + 512), 64);
+        const r = await this.s.run({ input: new T('float32', inp, [1, 576]), state: new T('float32', this.state, [2, 1, 128]),
+                                     sr: new T('int64', BigInt64Array.from([16000n]), []) });
+        out.push(r.output.data[0]); this.state = r.stateN.data; this.ctx = inp.slice(512);
+      }
+      this.buf = b.slice(o);
+      return out;
+    }
+  }
+
   // ---- LiveKit's Silero VADStream event logic (same defaults the nearfield.livekit plugin uses) ----
   class EventLogic {
     constructor(o = {}) { this.o = Object.assign({ act: 0.5, minSpeech: 0.05, minSilence: 0.55 }, o); this.reset(); }
@@ -201,5 +220,5 @@
     }
   }
 
-  g.Nearfield = { Engine, EventLogic, SR, HOP };
+  g.Nearfield = { Engine, EventLogic, Silero, SR, HOP };
 })(window);

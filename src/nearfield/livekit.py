@@ -26,12 +26,23 @@ from livekit.plugins.silero import vad as _silero
 
 from .primary_vad import THRESHOLD, PrimaryVAD
 
+SPEECH_CHECK = 0.5
+
 
 class _Model:
-    """Adapter with the interface Silero's VADStream expects from its OnnxModel."""
+    """Adapter with the interface Silero's VADStream expects from its OnnxModel.
 
-    def __init__(self, sessions, primary: str):
+    With speech_check=t, the primary-speaker probability is scaled by min(1, silero / t) on the same 32 ms window:
+    Silero vetoes non-speech sounds (taps, birds, coughs) that the near/far head can mistake for close speech,
+    and the head still decides near vs far.
+    """
+
+    def __init__(self, sessions, primary: str, speech_check: float | None = None, silero_session=None):
         self._v = PrimaryVAD(primary=primary, sessions=sessions)
+        self._check, self._sil_sess = speech_check, silero_session
+        self._sil = None
+        if self._check:
+            self._sil = _silero.onnx_model.OnnxModel(onnx_session=self._sil_sess, sample_rate=16000)
 
     sample_rate = 16000
     window_size_samples = 512
@@ -39,9 +50,14 @@ class _Model:
 
     def reset(self) -> None:
         self._v.reset()
+        if self._check:
+            self._sil = _silero.onnx_model.OnnxModel(onnx_session=self._sil_sess, sample_rate=16000)
 
     def __call__(self, x: np.ndarray) -> float:
-        return self._v(x)
+        p = self._v(x)
+        if self._sil is not None:
+            p *= min(1.0, float(self._sil(x)) / self._check)
+        return p
 
 
 class VAD(_silero.VAD):
@@ -59,12 +75,15 @@ class VAD(_silero.VAD):
         activation_threshold: float = THRESHOLD,
         deactivation_threshold: NotGivenOr[float] = NOT_GIVEN,
         threads: int = 1,
+        speech_check: float | None = SPEECH_CHECK,
     ) -> "VAD":
         """Same options and defaults as `silero.VAD.load` (activation 0.5, deactivation = activation - 0.15). Raise
         activation_threshold to 0.6 for fewer false starts in noisy rooms, at the cost of more missed one-word replies.
 
         primary: "near" (default) reacts only to the primary speaker; "any" to any speech, near or far.
         threads: onnxruntime threads per model call.
+        speech_check: Silero probability at which the primary-speaker probability counts in full (it is scaled by
+            min(1, silero / speech_check)); None turns the check off. Cuts false starts on real non-speech sounds.
         """
         if is_given(deactivation_threshold) and deactivation_threshold <= 0:
             raise ValueError("deactivation_threshold must be greater than 0")
@@ -77,14 +96,18 @@ class VAD(_silero.VAD):
             deactivation_threshold=deactivation_threshold if is_given(deactivation_threshold) else max(activation_threshold - 0.15, 0.01),
             sample_rate=16000,
         )
-        return cls(sessions=PrimaryVAD.load_sessions(threads), opts=opts, primary=primary)
+        sil = _silero.onnx_model.new_inference_session(force_cpu=True) if speech_check else None
+        return cls(sessions=PrimaryVAD.load_sessions(threads), opts=opts, primary=primary, speech_check=speech_check,
+                   silero_session=sil)
 
-    def __init__(self, *, sessions, opts, primary: str = "near") -> None:
+    def __init__(self, *, sessions, opts, primary: str = "near", speech_check: float | None = None,
+                 silero_session=None) -> None:
         agents.vad.VAD.__init__(self, capabilities=agents.vad.VADCapabilities(update_interval=0.032))
         import weakref
         self._sessions = sessions
         self._opts = opts
         self._primary = primary
+        self._check, self._sil_sess = speech_check, silero_session
         self._streams = weakref.WeakSet()
 
     @property
@@ -96,7 +119,7 @@ class VAD(_silero.VAD):
         return "nearfield"
 
     def stream(self) -> _silero.VADStream:
-        s = _silero.VADStream(self, self._opts, _Model(self._sessions, self._primary))
+        s = _silero.VADStream(self, self._opts, _Model(self._sessions, self._primary, self._check, self._sil_sess))
         self._streams.add(s)
         return s
 

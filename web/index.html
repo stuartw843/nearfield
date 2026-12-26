@@ -69,7 +69,7 @@ h2{font-size:20px;margin:0 0 4px}
 <section class="band">
 <div class="wrap">
   <h1>Primary-speaker VAD</h1>
-  <p class="lead">Is the person on the mic talking, someone in the background, or no one? The model answers every 8 ms, right here in your browser: Nearfield v2.3.1 plus the primary-VAD head, the same ONNX files as the Python package.</p>
+  <p class="lead">Is the person on the mic talking, someone in the background, or no one? The model answers every 8 ms, right here in your browser: Nearfield v2.3.1 plus the primary-VAD head, with LiveKit’s Silero as a speech check: the same ONNX files as the Python package.</p>
 
   <div class="stage">
     <div class="slab" aria-live="polite">
@@ -103,6 +103,13 @@ h2{font-size:20px;margin:0 0 4px}
       <div class="seg" role="group" aria-labelledby="primL">
         <button id="primNear" aria-pressed="true">Primary only</button>
         <button id="primAny" aria-pressed="false">Any speech</button>
+      </div>
+    </div>
+    <div class="group">
+      <span class="gl" id="chkL" title="Silero must also hear speech: stops taps, breaths and faint rumble from triggering">Speech check</span>
+      <div class="seg" role="group" aria-labelledby="chkL">
+        <button id="chkOn" aria-pressed="true">On</button>
+        <button id="chkOff" aria-pressed="false">Off</button>
       </div>
     </div>
     <div class="group">
